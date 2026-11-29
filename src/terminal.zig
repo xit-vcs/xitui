@@ -100,13 +100,6 @@ pub const Core = switch (builtin.target.os.tag) {
             lpNumberOfEventsRead: *std.os.windows.DWORD,
         ) callconv(.winapi) std.os.windows.BOOL;
 
-        pub extern "kernel32" fn PeekConsoleInputW(
-            hConsoleInput: std.os.windows.HANDLE,
-            lpBuffer: [*]INPUT_RECORD,
-            nLength: std.os.windows.DWORD,
-            lpNumberOfEventsRead: *std.os.windows.DWORD,
-        ) callconv(.winapi) std.os.windows.BOOL;
-
         pub extern "kernel32" fn GetConsoleMode(
             hConsoleHandle: std.os.windows.HANDLE,
             lpMode: *std.os.windows.DWORD,
@@ -152,10 +145,9 @@ pub const Core = switch (builtin.target.os.tag) {
             lpReserved: ?std.os.windows.LPVOID,
         ) callconv(.winapi) std.os.windows.BOOL;
 
-        pub extern "kernel32" fn WaitForSingleObjectEx(
+        pub extern "kernel32" fn WaitForSingleObject(
             hHandle: std.os.windows.HANDLE,
             dwMilliseconds: std.os.windows.DWORD,
-            bAlertable: std.os.windows.BOOL,
         ) callconv(.winapi) std.os.windows.DWORD;
 
         pub fn setConsoleCtrlHandler(handler_routine: ?HANDLER_ROUTINE, add: bool) !void {
@@ -178,31 +170,17 @@ pub const Core = switch (builtin.target.os.tag) {
             return .TRUE;
         }
 
-        pub const WaitForSingleObjectError = error{
-            WaitAbandoned,
-            WaitTimeOut,
-            Unexpected,
-        };
+        const WAIT_OBJECT_0: std.os.windows.DWORD = 0x00000000;
+        const WAIT_ABANDONED: std.os.windows.DWORD = 0x00000080;
+        const WAIT_TIMEOUT: std.os.windows.DWORD = 0x00000102;
+        const WAIT_FAILED: std.os.windows.DWORD = 0xFFFFFFFF;
 
-        pub fn waitForSingleObject(handle: std.os.windows.HANDLE, milliseconds: std.os.windows.DWORD) WaitForSingleObjectError!void {
-            return waitForSingleObjectEx(handle, milliseconds, false);
-        }
-
-        pub const WAIT_ABANDONED = 0x00000080;
-        pub const WAIT_ABANDONED_0 = WAIT_ABANDONED + 0;
-        pub const WAIT_OBJECT_0 = 0x00000000;
-        pub const WAIT_TIMEOUT = 0x00000102;
-        pub const WAIT_FAILED = 0xFFFFFFFF;
-        pub const INFINITE = 0xFFFFFFFF;
-
-        pub fn waitForSingleObjectEx(handle: std.os.windows.HANDLE, milliseconds: std.os.windows.DWORD, alertable: bool) WaitForSingleObjectError!void {
-            switch (WaitForSingleObjectEx(handle, milliseconds, if (alertable) .TRUE else .FALSE)) {
-                WAIT_ABANDONED => return error.WaitAbandoned,
+        fn waitForSingleObject(handle: std.os.windows.HANDLE, milliseconds: std.os.windows.DWORD) !void {
+            switch (WaitForSingleObject(handle, milliseconds)) {
                 WAIT_OBJECT_0 => return,
+                WAIT_ABANDONED => return error.WaitAbandoned,
                 WAIT_TIMEOUT => return error.WaitTimeOut,
-                WAIT_FAILED => switch (std.os.windows.GetLastError()) {
-                    else => |err| return std.os.windows.unexpectedError(err),
-                },
+                WAIT_FAILED => return std.os.windows.unexpectedError(std.os.windows.GetLastError()),
                 else => return error.Unexpected,
             }
         }
@@ -267,7 +245,23 @@ pub const Core = switch (builtin.target.os.tag) {
             }
         };
 
-        fn uncook(self: *Core) !void {
+        fn open(_: std.Io, allocator: std.mem.Allocator, parser: EscapeParser, write_buffer: []u8) !Core {
+            const tty = Tty{
+                .old_out_mode = undefined,
+                .old_in_mode = undefined,
+            };
+            return .{
+                .tty = tty,
+                .write_buffer = write_buffer,
+                .writer = tty.writer(write_buffer),
+                .allocator = allocator,
+                .parser = parser,
+            };
+        }
+
+        fn close(_: *Core, _: std.Io) void {}
+
+        fn enableRaw(self: *Core) !void {
             const out_handle = std.Io.File.stdout().handle;
             if (GetConsoleMode(out_handle, &self.tty.old_out_mode) == .FALSE) {
                 return error.FailedToGetConsoleMode;
@@ -302,27 +296,39 @@ pub const Core = switch (builtin.target.os.tag) {
             if (SetConsoleMode(in_handle, new_in_mode) == .FALSE) {
                 return error.FailedToSetConsoleMode;
             }
-            errdefer _ = SetConsoleMode(in_handle, self.tty.old_in_mode);
-
-            try hideCursor(&self.writer.interface);
-            try enterAlt(&self.writer.interface);
-            try clearStyle(&self.writer.interface);
-            try enableMouse(&self.writer.interface);
-            try self.writer.interface.flush();
         }
 
-        fn cook(self: *Core) !void {
-            // restore the modes even if writing the cleanup sequences fails
-            defer {
-                _ = SetConsoleMode(std.Io.File.stdout().handle, self.tty.old_out_mode);
-                _ = SetConsoleMode(std.Io.File.stdin().handle, self.tty.old_in_mode);
+        fn restoreModes(self: *Core) void {
+            _ = SetConsoleMode(std.Io.File.stdout().handle, self.tty.old_out_mode);
+            _ = SetConsoleMode(std.Io.File.stdin().handle, self.tty.old_in_mode);
+        }
+
+        // bypasses self.writer and large stack buffers so it is safe to call
+        // from a crash handler
+        fn restore(self: *Core) void {
+            defer self.restoreModes();
+            var buf: [128]u8 = undefined;
+            const bytes = restoreBytes(&buf);
+            var utf16: [buf.len]u16 = undefined;
+            for (bytes, 0..) |b, i| utf16[i] = b;
+            const seq = utf16[0..bytes.len];
+            const out_handle = std.Io.File.stdout().handle;
+            var written: usize = 0;
+            while (written < seq.len) {
+                const remaining = seq[written..];
+                var num_written: std.os.windows.DWORD = undefined;
+                if (WriteConsoleW(out_handle, remaining.ptr, @intCast(remaining.len), &num_written, null) == .FALSE) break;
+                if (num_written == 0) break;
+                written += num_written;
             }
-            try disableMouse(&self.writer.interface);
-            try clearStyle(&self.writer.interface);
-            try leaveAlt(&self.writer.interface);
-            try showCursor(&self.writer.interface);
-            try attributeReset(&self.writer.interface);
-            try self.writer.interface.flush();
+        }
+
+        fn installHandlers(_: *Core) !void {
+            try setConsoleCtrlHandler(ctrlHandler, true);
+        }
+
+        fn removeHandlers(_: *Core) void {
+            setConsoleCtrlHandler(ctrlHandler, false) catch {};
         }
 
         // virtual terminal input delivers the input stream one utf-16 unit
@@ -342,9 +348,7 @@ pub const Core = switch (builtin.target.os.tag) {
                 const first = high orelse return;
                 break :blk std.unicode.utf16DecodeSurrogatePair(&.{ first, unit }) catch unreachable;
             } else unit;
-            var utf8: [4]u8 = undefined;
-            const len = std.unicode.utf8Encode(codepoint, &utf8) catch return;
-            for (0..@max(1, event.wRepeatCount)) |_| try self.parser.queueBytes(utf8[0..len]);
+            for (0..@max(1, event.wRepeatCount)) |_| try self.parser.writeCodepoint(codepoint);
             self.input_deadline.received(io);
         }
 
@@ -410,7 +414,24 @@ pub const Core = switch (builtin.target.os.tag) {
             resized.store(true, .monotonic);
         }
 
-        fn handleSignals(self: *Core) void {
+        fn open(io: std.Io, allocator: std.mem.Allocator, parser: EscapeParser, write_buffer: []u8) !Core {
+            const tty = try std.Io.Dir.cwd().openFile(io, "/dev/tty", .{ .mode = .read_write });
+            return .{
+                .tty = tty,
+                .write_buffer = write_buffer,
+                .writer = tty.writer(io, write_buffer),
+                .allocator = allocator,
+                .cooked_termios = undefined,
+                .raw = undefined,
+                .parser = parser,
+            };
+        }
+
+        fn close(self: *Core, io: std.Io) void {
+            self.tty.close(io);
+        }
+
+        fn installHandlers(self: *Core) !void {
             for (signals, &self.old_actions) |sig, *old_action| {
                 std.posix.sigaction(sig, &.{
                     .handler = .{ .handler = if (sig == .WINCH) onResize else onQuit },
@@ -421,15 +442,14 @@ pub const Core = switch (builtin.target.os.tag) {
         }
 
         // hand the signals back, so ctrl+c stops the process again
-        fn restoreSignals(self: *Core) void {
+        fn removeHandlers(self: *Core) void {
             for (signals, &self.old_actions) |sig, *old_action| {
                 std.posix.sigaction(sig, old_action, null);
             }
         }
 
-        fn uncook(self: *Core) !void {
+        fn enableRaw(self: *Core) !void {
             self.cooked_termios = try std.posix.tcgetattr(self.tty.handle);
-            errdefer self.cook() catch {};
 
             self.raw = self.cooked_termios;
             // ECHO must stay off: with it on the terminal echoes input bytes
@@ -463,23 +483,36 @@ pub const Core = switch (builtin.target.os.tag) {
                 self.raw.cc[@backingInt(std.posix.V.DSUSP)] = disabled;
             }
             try std.posix.tcsetattr(self.tty.handle, .FLUSH, self.raw);
-
-            try hideCursor(&self.writer.interface);
-            try enterAlt(&self.writer.interface);
-            try clearStyle(&self.writer.interface);
-            try enableMouse(&self.writer.interface);
-            try self.writer.interface.flush();
         }
 
-        fn cook(self: *Core) !void {
-            try disableMouse(&self.writer.interface);
-            try clearStyle(&self.writer.interface);
-            try leaveAlt(&self.writer.interface);
-            try showCursor(&self.writer.interface);
-            try attributeReset(&self.writer.interface);
-            try self.writer.interface.flush();
+        fn restoreModes(self: *Core) void {
+            while (true) {
+                switch (std.posix.errno(std.posix.system.tcsetattr(self.tty.handle, .FLUSH, &self.cooked_termios))) {
+                    .INTR => continue,
+                    else => return,
+                }
+            }
+        }
 
-            try std.posix.tcsetattr(self.tty.handle, .FLUSH, self.cooked_termios);
+        // uses raw async-signal-safe syscalls so it is safe to call from a
+        // crash or signal handler without touching self.writer
+        fn restore(self: *Core) void {
+            defer self.restoreModes();
+            var buf: [128]u8 = undefined;
+            const bytes = restoreBytes(&buf);
+            var written: usize = 0;
+            while (written < bytes.len) {
+                const remaining = bytes[written..];
+                const rc = std.posix.system.write(self.tty.handle, remaining.ptr, remaining.len);
+                switch (std.posix.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc == 0) break;
+                        written += @intCast(rc);
+                    },
+                    .INTR => continue,
+                    else => break,
+                }
+            }
         }
 
         fn readKey(self: *Core, io: std.Io, blocking: bool) !?inp.Key {
@@ -515,10 +548,13 @@ pub const Core = switch (builtin.target.os.tag) {
             // darwin's std.c.T lacks FIONREAD
             const fionread = if (@hasDecl(std.posix.T, "FIONREAD")) std.posix.T.FIONREAD else 0x4004667f;
             var n: c_int = 0;
-            const rc = std.posix.system.ioctl(self.tty.handle, fionread, @intFromPtr(&n));
-            switch (std.posix.errno(rc)) {
-                .SUCCESS => return @intCast(@max(0, n)),
-                else => |err| return std.posix.unexpectedErrno(err),
+            while (true) {
+                const rc = std.posix.system.ioctl(self.tty.handle, fionread, @intFromPtr(&n));
+                switch (std.posix.errno(rc)) {
+                    .SUCCESS => return @intCast(@max(0, n)),
+                    .INTR => continue,
+                    else => |err| return std.posix.unexpectedErrno(err),
+                }
             }
         }
     },
@@ -530,101 +566,59 @@ pub const Terminal = struct {
     render_state: RenderState,
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator) !Terminal {
-        switch (builtin.target.os.tag) {
-            .windows => {
-                const tty = Core.Tty{
-                    .old_out_mode = undefined,
-                    .old_in_mode = undefined,
-                };
+        var parser = try EscapeParser.init(allocator);
+        errdefer parser.deinit();
 
-                var parser = try EscapeParser.init(allocator);
-                errdefer parser.deinit();
+        const write_buffer = try allocator.alloc(u8, write_buffer_size);
+        errdefer allocator.free(write_buffer);
 
-                const write_buffer = try allocator.alloc(u8, write_buffer_size);
-                errdefer allocator.free(write_buffer);
+        var self = Terminal{
+            .core = try Core.open(io, allocator, parser, write_buffer),
+            .size = .{ .width = 0, .height = 0 },
+            .render_state = RenderState.init(allocator),
+        };
+        errdefer self.core.close(io);
 
-                var self = Terminal{
-                    .core = .{
-                        .tty = tty,
-                        .write_buffer = write_buffer,
-                        .writer = tty.writer(write_buffer),
-                        .allocator = allocator,
-                        .parser = parser,
-                    },
-                    .size = .{ .width = 0, .height = 0 },
-                    .render_state = RenderState.init(allocator),
-                };
+        try self.uncook();
+        errdefer self.cook() catch {};
 
-                try self.core.uncook();
-                errdefer self.core.cook() catch {};
+        // a terminal that quit or resized earlier in this process mustn't
+        // leak stale state into this one
+        quit.store(false, .monotonic);
+        resized.store(false, .monotonic);
+        try self.core.installHandlers();
+        errdefer self.core.removeHandlers();
 
-                quit.store(false, .monotonic);
-                try Core.setConsoleCtrlHandler(Core.ctrlHandler, true);
-                errdefer Core.setConsoleCtrlHandler(Core.ctrlHandler, false) catch {};
+        self.size = try self.getSize();
+        return self;
+    }
 
-                try self.core.writer.interface.writeAll("\x1B[?1049h"); // clear screen
-                try self.core.writer.interface.flush();
-                self.size = try self.getSize();
+    fn uncook(self: *Terminal) !void {
+        try self.core.enableRaw();
+        errdefer self.core.restoreModes();
 
-                return self;
-            },
-            else => {
-                var tty = try std.Io.Dir.cwd().openFile(io, "/dev/tty", .{ .mode = .read_write });
-                errdefer tty.close(io);
+        try hideCursor(&self.core.writer.interface);
+        try enterAlt(&self.core.writer.interface);
+        try clearStyle(&self.core.writer.interface);
+        try enableMouse(&self.core.writer.interface);
+        try self.core.writer.interface.flush();
+    }
 
-                var parser = try EscapeParser.init(allocator);
-                errdefer parser.deinit();
-
-                const write_buffer = try allocator.alloc(u8, write_buffer_size);
-                errdefer allocator.free(write_buffer);
-
-                var self = Terminal{
-                    .core = .{
-                        .tty = tty,
-                        .write_buffer = write_buffer,
-                        .writer = tty.writer(io, write_buffer),
-                        .allocator = allocator,
-                        .cooked_termios = undefined,
-                        .raw = undefined,
-                        .parser = parser,
-                    },
-                    .size = .{ .width = 0, .height = 0 },
-                    .render_state = RenderState.init(allocator),
-                };
-
-                try self.core.uncook();
-                errdefer self.core.cook() catch {};
-
-                // a terminal that quit earlier in this process mustn't make
-                // this one start out quitting
-                quit.store(false, .monotonic);
-                self.core.handleSignals();
-                errdefer self.core.restoreSignals();
-
-                self.size = try self.getSize();
-
-                return self;
-            },
-        }
+    fn cook(self: *Terminal) !void {
+        // restore the modes even if writing the cleanup sequences fails
+        defer self.core.restoreModes();
+        try writeRestore(&self.core.writer.interface);
+        try self.core.writer.interface.flush();
     }
 
     pub fn deinit(self: *Terminal, io: std.Io) void {
+        _ = active_terminal.cmpxchgStrong(self, null, .acq_rel, .monotonic);
         self.render_state.deinit();
-        switch (builtin.target.os.tag) {
-            .windows => {
-                Core.setConsoleCtrlHandler(Core.ctrlHandler, false) catch {};
-                self.core.cook() catch {};
-                self.core.parser.deinit();
-                self.core.allocator.free(self.core.write_buffer);
-            },
-            else => {
-                self.core.cook() catch {};
-                self.core.restoreSignals();
-                self.core.parser.deinit();
-                self.core.allocator.free(self.core.write_buffer);
-                self.core.tty.close(io);
-            },
-        }
+        self.cook() catch {};
+        self.core.removeHandlers();
+        self.core.parser.deinit();
+        self.core.allocator.free(self.core.write_buffer);
+        self.core.close(io);
     }
 
     pub fn getSize(self: *const Terminal) !Size {
@@ -644,10 +638,13 @@ pub const Terminal = struct {
             },
             else => {
                 var win_size = std.mem.zeroes(std.posix.winsize);
-                const rc = std.posix.system.ioctl(self.core.tty.handle, std.posix.T.IOCGWINSZ, @intFromPtr(&win_size));
-                switch (std.posix.errno(rc)) {
-                    .SUCCESS => {},
-                    else => |err| return std.posix.unexpectedErrno(err),
+                while (true) {
+                    const rc = std.posix.system.ioctl(self.core.tty.handle, std.posix.T.IOCGWINSZ, @intFromPtr(&win_size));
+                    switch (std.posix.errno(rc)) {
+                        .SUCCESS => break,
+                        .INTR => continue,
+                        else => |err| return std.posix.unexpectedErrno(err),
+                    }
                 }
                 return .{
                     .width = win_size.col,
@@ -678,10 +675,10 @@ pub const Terminal = struct {
 
     // put the terminal back into its cooked state (leave the alternate screen,
     // show the cursor, restore the original mode). safe to call from a panic
-    // handler so a crash's stack trace is printed on a usable terminal instead
-    // of being mangled by raw mode and the alternate buffer.
+    // or signal handler so a crash's stack trace is printed on a usable
+    // terminal instead of being mangled by raw mode and the alternate buffer.
     pub fn restore(self: *Terminal) void {
-        self.core.cook() catch {};
+        self.core.restore();
     }
 
     // see writeBackgroundQuery; the reply arrives through readKey
@@ -969,6 +966,21 @@ fn writeControl(writer: *std.Io.Writer, comptime format: []const u8, args: anyty
     var buffer: [64]u8 = undefined;
     const control = std.mem.print(&buffer, format, args) catch return error.WriteFailed;
     try writer.writeAll(control);
+}
+
+fn writeRestore(writer: *std.Io.Writer) !void {
+    try writer.writeAll("\x1B[?2026l"); // end synchronized update
+    try disableMouse(writer);
+    try clearStyle(writer);
+    try leaveAlt(writer);
+    try showCursor(writer);
+    try attributeReset(writer);
+}
+
+fn restoreBytes(buf: *[128]u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    writeRestore(&w) catch unreachable;
+    return w.buffered();
 }
 
 pub fn enterAlt(writer: *std.Io.Writer) !void {
@@ -1395,13 +1407,13 @@ pub const EscapeParser = struct {
 var active_terminal = std.atomic.Value(?*Terminal).init(null);
 
 pub fn setActive(terminal: ?*Terminal) void {
-    active_terminal.store(terminal, .monotonic);
+    active_terminal.store(terminal, .release);
 }
 
 // std.debug calls this just before it dumps a panic or signal (SIGSEGV/SIGILL/
 // SIGBUS/SIGFPE) stack trace
 fn crashHandler(_: ?*anyopaque) void {
-    if (active_terminal.load(.monotonic)) |t| t.restore();
+    if (active_terminal.load(.acquire)) |t| t.restore();
 }
 
 // a drop-in for std's debug io that behaves identically except it cooks the
