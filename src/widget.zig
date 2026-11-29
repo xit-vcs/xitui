@@ -155,11 +155,17 @@ pub fn Box(comptime Widget: type) type {
             self.clearGrid();
 
             const border_size: usize = if (self.options.border) |_| 1 else 0;
-            if (constraint.max_size.width) |max_width| {
-                if (max_width <= border_size * 2) return;
-            }
-            if (constraint.max_size.height) |max_height| {
-                if (max_height <= border_size * 2) return;
+            const too_small = (if (constraint.max_size.width) |w| w <= border_size * 2 else false) or
+                (if (constraint.max_size.height) |h| h <= border_size * 2 else false);
+            if (too_small) {
+                self.getFocus().clear();
+                for (self.children.values()) |*child| {
+                    child.rect = null;
+                    child.widget.clearGrid();
+                    child.widget.getFocus().clear();
+                    child.widget.getFocus().scroll = null;
+                }
+                return;
             }
 
             const LayoutChild = struct {
@@ -255,13 +261,14 @@ pub fn Box(comptime Widget: type) type {
             // the child clips when the leftover is tight and disappears at zero —
             // yielding before any sibling is dropped.
             if (shrink_budget) |budget| {
+                var remaining_budget = budget;
                 for (layout_order.items) |*layout_child| {
                     const child = &self.children.values()[layout_child.index];
                     if (child.hidden) continue;
                     if (child.flex != .shrink) continue;
                     const measure_max: layout.MaybeSize = switch (self.options.direction) {
-                        .horiz => .{ .width = budget, .height = remaining_height_maybe },
-                        .vert => .{ .width = remaining_width_maybe, .height = budget },
+                        .horiz => .{ .width = remaining_budget, .height = remaining_height_maybe },
+                        .vert => .{ .width = remaining_width_maybe, .height = remaining_budget },
                     };
                     try child.widget.build(allocator, .{
                         .min_size = .{ .width = null, .height = null },
@@ -271,6 +278,7 @@ pub fn Box(comptime Widget: type) type {
                         .horiz => grid.size.width,
                         .vert => grid.size.height,
                     } else 0;
+                    remaining_budget -|= measured;
                     layout_child.min_size = switch (self.options.direction) {
                         .horiz => .{ .width = measured, .height = null },
                         .vert => .{ .width = null, .height = measured },
@@ -283,6 +291,11 @@ pub fn Box(comptime Widget: type) type {
                 .horiz => if (constraint.max_size.width orelse constraint.min_size.width) |target| target -| border_size * 2 else null,
                 .vert => if (constraint.max_size.height orelse constraint.min_size.height) |target| target -| border_size * 2 else null,
             };
+
+            var last_visible_index: ?usize = null;
+            for (layout_order.items, 0..) |layout_child, i| {
+                if (!self.children.values()[layout_child.index].hidden) last_visible_index = i;
+            }
 
             // how many children have been laid out, each after the first
             // taking a gap before it
@@ -297,22 +310,23 @@ pub fn Box(comptime Widget: type) type {
                 // placement loop routes it through the no-grid branch.
                 if (child.hidden) continue;
 
-                // skip any children after the first if their min size is too large
-                if (sorted_child_index > 0) {
+                // skip any children after the first laid-out child if their min
+                // size doesn't fit in what remains
+                if (placed > 0) {
                     // the gap only takes room along the main axis
                     const gap_w: usize = if (self.options.direction == .horiz) gap else 0;
                     const gap_h: usize = if (self.options.direction == .vert) gap else 0;
-                    if (remaining_width_maybe) |remaining_width| {
-                        if (remaining_width <= gap_w) continue;
-                        if (layout_child.min_size.width) |min_width| {
-                            if (remaining_width < gap_w + min_width) continue;
-                        }
-                    }
-                    if (remaining_height_maybe) |remaining_height| {
-                        if (remaining_height <= gap_h) continue;
-                        if (layout_child.min_size.height) |min_height| {
-                            if (remaining_height < gap_h + min_height) continue;
-                        }
+                    const fits_w = if (remaining_width_maybe) |remaining_width|
+                        remaining_width > gap_w and (if (layout_child.min_size.width) |min_width| remaining_width >= gap_w + min_width else true)
+                    else
+                        true;
+                    const fits_h = if (remaining_height_maybe) |remaining_height|
+                        remaining_height > gap_h and (if (layout_child.min_size.height) |min_height| remaining_height >= gap_h + min_height else true)
+                    else
+                        true;
+                    if (!fits_w or !fits_h) {
+                        if (child.flex == .grow) grow_count -= 1;
+                        continue;
                     }
                 }
 
@@ -340,8 +354,10 @@ pub fn Box(comptime Widget: type) type {
                             .vert => next_layout_child.min_size.height,
                         };
                         if (next_min_main) |minimum| {
-                            if (remaining.* >= self_min_main + minimum) {
-                                remaining.* -= minimum;
+                            if (minimum == 0) continue;
+                            const need = minimum + self.options.gap;
+                            if (remaining.* >= self_min_main + need) {
+                                remaining.* -= need;
                             }
                         }
                     }
@@ -362,25 +378,21 @@ pub fn Box(comptime Widget: type) type {
                 }
 
                 // propagate whatever's left of our parent's min-size to the
-                // last fixed child. flexible children handle that space above.
-                if (sorted_child_index + 1 == layout_order.items.len and child.flex == .none) {
+                // last visible fixed child. flexible children handle that space above.
+                if (last_visible_index == sorted_child_index and child.flex == .none) {
                     switch (self.options.direction) {
                         .vert => if (constraint.min_size.height) |min_h| {
-                            const inner_min = if (min_h > border_size * 2) min_h - border_size * 2 else 0;
-                            if (inner_min > height) {
-                                const remaining = inner_min - height;
-                                if (remaining > (child_min_size.height orelse 0)) {
-                                    child_min_size.height = remaining;
-                                }
+                            const inner_min = min_h -| border_size * 2;
+                            const remaining = inner_min -| (height + gap);
+                            if (remaining > (child_min_size.height orelse 0)) {
+                                child_min_size.height = remaining;
                             }
                         },
                         .horiz => if (constraint.min_size.width) |min_w| {
-                            const inner_min = if (min_w > border_size * 2) min_w - border_size * 2 else 0;
-                            if (inner_min > width) {
-                                const remaining = inner_min - width;
-                                if (remaining > (child_min_size.width orelse 0)) {
-                                    child_min_size.width = remaining;
-                                }
+                            const inner_min = min_w -| border_size * 2;
+                            const remaining = inner_min -| (width + gap);
+                            if (remaining > (child_min_size.width orelse 0)) {
+                                child_min_size.width = remaining;
                             }
                         },
                     }
@@ -413,6 +425,13 @@ pub fn Box(comptime Widget: type) type {
                         },
                     }
                 }
+
+                if (child_max_width) |max_w| if (child_min_size.width) |*min_w| {
+                    min_w.* = @min(min_w.*, max_w);
+                };
+                if (child_max_height) |max_h| if (child_min_size.height) |*min_h| {
+                    min_h.* = @min(min_h.*, max_h);
+                };
 
                 try child.widget.build(allocator, .{
                     .min_size = child_min_size,
