@@ -984,15 +984,11 @@ fn restoreBytes(buf: *[128]u8) []const u8 {
 }
 
 pub fn enterAlt(writer: *std.Io.Writer) !void {
-    try writer.writeAll("\x1B[s"); // save cursor position
-    try writer.writeAll("\x1B[?47h"); // save screen
-    try writer.writeAll("\x1B[?1049h"); // enable alternative buffer
+    try writer.writeAll("\x1B[?1049h");
 }
 
 pub fn leaveAlt(writer: *std.Io.Writer) !void {
-    try writer.writeAll("\x1B[?1049l"); // disable alternative buffer
-    try writer.writeAll("\x1B[?47l"); // restore screen
-    try writer.writeAll("\x1B[u"); // restore cursor position
+    try writer.writeAll("\x1B[?1049l");
 }
 
 pub fn hideCursor(writer: *std.Io.Writer) !void {
