@@ -1629,17 +1629,21 @@ pub fn Scroll(comptime Widget: type) type {
         // the constraint to lay the child out under, shrinking the bounded axis
         // by the column/row each bar reserves so content never sits under it.
         fn childConstraint(direction: ScrollDirection, constraint: layout.Constraint, reserve_w: usize, reserve_h: usize) layout.Constraint {
+            const min_size: layout.MaybeSize = .{
+                .width = if (constraint.min_size.width) |w| w -| reserve_w else null,
+                .height = if (constraint.min_size.height) |h| h -| reserve_h else null,
+            };
             return switch (direction) {
                 .vert => .{
-                    .min_size = constraint.min_size,
+                    .min_size = min_size,
                     .max_size = .{ .width = subReserve(constraint.max_size.width, reserve_w), .height = null },
                 },
                 .horiz => .{
-                    .min_size = constraint.min_size,
+                    .min_size = min_size,
                     .max_size = .{ .width = null, .height = subReserve(constraint.max_size.height, reserve_h) },
                 },
                 .both => .{
-                    .min_size = constraint.min_size,
+                    .min_size = min_size,
                     .max_size = .{ .width = null, .height = null },
                 },
             };
@@ -1668,6 +1672,8 @@ pub fn Scroll(comptime Widget: type) type {
             self.clearGrid();
             // drop the borrowed content grid before the child can rebuild
             self.getFocus().scroll = null;
+            self.viewport = null;
+            self.content_size = null;
 
             if (constraint.max_size.width == 0 or constraint.max_size.height == 0) {
                 self.getFocus().clear();
@@ -1708,31 +1714,30 @@ pub fn Scroll(comptime Widget: type) type {
 
             var reserve_w: usize = 0;
             var reserve_h: usize = 0;
-            if (self.child.getGrid()) |measured| {
-                const vp_w = constraint.max_size.width orelse measured.size.width;
-                const vp_h = constraint.max_size.height orelse measured.size.height;
+            if (self.options.show_bar) {
                 const can_vert = dir == .vert or dir == .both;
                 const can_horiz = dir == .horiz or dir == .both;
-
-                // a bar shrinks the cross viewport by one, which can tip the other
-                // axis into overflowing; resolve both together. content size is
-                // fixed for .both (unbounded child) and the cross axis doesn't
-                // affect overflow for single-direction scrolls, so this settles in
-                // one pass.
-                if (self.options.show_bar) {
+                // a bar shrinks the cross viewport by one, which can tip the
+                // other axis into overflowing — or, once min_size shrinks for a
+                // .both child, let a spurious cross bar drop back out.
+                for (0..2) |_| {
+                    const measured = self.child.getGrid() orelse break;
+                    const vp_w = constraint.max_size.width orelse measured.size.width;
+                    const vp_h = constraint.max_size.height orelse measured.size.height;
+                    var next_w: usize = 0;
+                    var next_h: usize = 0;
                     for (0..2) |_| {
                         // hide the bar if there isn't room for it and at
                         // least one column or row of content
-                        reserve_w = if (can_vert and vp_w > 1 and measured.size.height > vp_h -| reserve_h) 1 else 0;
-                        reserve_h = if (can_horiz and vp_h > 1 and measured.size.width > vp_w -| reserve_w) 1 else 0;
+                        next_w = if (can_vert and vp_w > 1 and measured.size.height > vp_h -| next_h) 1 else 0;
+                        next_h = if (can_horiz and vp_h > 1 and measured.size.width > vp_w -| next_w) 1 else 0;
                     }
-                }
-
-                // re-lay the child in the reduced space so it wraps/clips to the
-                // area left beside the bar. (.both leaves the child unbounded, so
-                // there's nothing to redo.)
-                if ((reserve_w != 0 or reserve_h != 0) and dir != .both) {
-                    try self.child.build(allocator, childConstraint(dir, constraint, reserve_w, reserve_h), root_focus);
+                    if (next_w == reserve_w and next_h == reserve_h) break;
+                    reserve_w = next_w;
+                    reserve_h = next_h;
+                    if (dir != .both or constraint.min_size.width != null or constraint.min_size.height != null) {
+                        try self.child.build(allocator, childConstraint(dir, constraint, reserve_w, reserve_h), root_focus);
+                    }
                 }
             }
 
@@ -1810,11 +1815,12 @@ pub fn Scroll(comptime Widget: type) type {
         }
 
         // the offset that shows [start, start + length) in a viewport of
-        // `view` cells: the span's start when that lies before the offset,
-        // otherwise just far enough along to reach its end
+        // `view` cells: the span's start when that lies before the offset or
+        // the span exceeds the viewport, otherwise just far enough along to
+        // reach its end
         fn offsetToShow(offset: isize, start: isize, length: usize, view: usize) isize {
             if (start < offset) return start;
-            return @max(offset, start + @as(isize, @intCast(length)) - @as(isize, @intCast(view)));
+            return @max(offset, @min(start, start + @as(isize, @intCast(length)) - @as(isize, @intCast(view))));
         }
 
         pub fn scrollToRect(self: *Scroll(Widget), rect: layout.IRect) void {
