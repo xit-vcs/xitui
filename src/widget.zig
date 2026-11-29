@@ -222,32 +222,28 @@ pub fn Box(comptime Widget: type) type {
             // size left once every other child has its minimum. null when there's
             // no shrink child or the main axis is unbounded.
             const shrink_budget: ?usize = blk: {
-                var any_shrink = false;
-                for (layout_order.items) |layout_child| {
-                    const child = self.children.values()[layout_child.index];
-                    if (child.flex == .shrink) {
-                        any_shrink = true;
-                        break;
-                    }
-                }
-                if (!any_shrink) break :blk null;
                 const main_remaining = switch (self.options.direction) {
                     .horiz => remaining_width_maybe,
                     .vert => remaining_height_maybe,
                 } orelse break :blk null;
+                var any_shrink = false;
                 var others: usize = 0;
                 var shown: usize = 0;
                 for (layout_order.items) |layout_child| {
                     const child = self.children.values()[layout_child.index];
                     if (child.hidden) continue;
                     shown += 1;
-                    if (child.flex == .shrink) continue;
+                    if (child.flex == .shrink) {
+                        any_shrink = true;
+                        continue;
+                    }
                     const min_main = switch (self.options.direction) {
                         .horiz => layout_child.min_size.width,
                         .vert => layout_child.min_size.height,
                     };
                     others += min_main orelse 0;
                 }
+                if (!any_shrink) break :blk null;
                 break :blk main_remaining -| others -| self.options.gap * (shown -| 1);
             };
 
@@ -818,7 +814,7 @@ pub const TextBox = struct {
                 const c = content[end - 1];
                 if (c == ')' and parens < 0) {
                     parens += 1;
-                } else if (std.mem.findScalar(u21, &.{ '.', ',', ':', ';', '!', '?', '\'', '"' }, c) == null) break;
+                } else if (std.mem.findScalar(u21, &.{ '.', ',', ':', ';', '!', '?', '\'' }, c) == null) break;
             }
             if (end == i + prefix_len) continue;
             try self.links.append(allocator, .{ .start = i, .end = end, .text_start = self.link_text.items.len });
@@ -1020,8 +1016,6 @@ fn wrapWords(allocator: std.mem.Allocator, lines: *std.ArrayList(Line), content:
 
 pub const TextInputOptions = struct {
     border: ?draw.Border = .single_dashed,
-    // draw a visible border dashed, or solid when false
-    dashed: bool = true,
     round_corners: bool = false,
     // visible width in codepoints, excluding the border (null = fill
     // the available width)
@@ -1184,13 +1178,11 @@ pub const TextInput = struct {
         }
     }
 
-    // the cursor's visual row and its codepoint offset within that row.
-    // offset is an index distance, not a screen column — columnsBetween
-    // converts it when drawing.
-    fn cursorRowCol(self: *const TextInput) struct { row: usize, offset: usize } {
+    // the visual row the cursor currently sits on
+    fn cursorRow(self: *const TextInput) usize {
         var row = self.row_starts.items.len - 1;
         while (self.row_starts.items[row] > self.cursor) row -= 1;
-        return .{ .row = row, .offset = self.cursor - self.row_starts.items[row] };
+        return row;
     }
 
     // the largest cursor index on the row: its "\n" (or last soft-wrapped
@@ -1208,25 +1200,24 @@ pub const TextInput = struct {
         if (!self.options.multiline) return true;
         const wrap_width = self.last_wrap_width orelse return true;
         try self.computeRowStarts(allocator, wrap_width);
-        return self.cursorRowCol().row == 0;
+        return self.cursorRow() == 0;
     }
 
     pub fn cursorOnLastRow(self: *TextInput, allocator: std.mem.Allocator) !bool {
         if (!self.options.multiline) return true;
         const wrap_width = self.last_wrap_width orelse return true;
         try self.computeRowStarts(allocator, wrap_width);
-        return self.cursorRowCol().row == self.row_starts.items.len - 1;
+        return self.cursorRow() == self.row_starts.items.len - 1;
     }
 
     pub fn build(self: *TextInput, allocator: std.mem.Allocator, constraint: layout.Constraint, root_focus: *Focus) !void {
         self.clearGrid();
 
+        const focused = root_focus.grandchild_id == self.focus.id;
         const effective_border: ?draw.Border = if (self.options.border) |base| .{ .kind = switch (base.kind) {
-            .hidden => .hidden,
-            else => if (root_focus.grandchild_id == self.focus.id)
-                (if (self.options.dashed) .double_dashed else .double)
-            else
-                (if (self.options.dashed) .single_dashed else .single),
+            .single => if (focused) .double else .single,
+            .single_dashed => if (focused) .double_dashed else .single_dashed,
+            .hidden, .double, .double_dashed => base.kind,
         }, .style = base.style } else null;
 
         const border_size: usize = if (effective_border) |_| 1 else 0;
@@ -1377,11 +1368,11 @@ pub const TextInput = struct {
         self.last_wrap_width = wrap_width;
 
         // keep the cursor's row inside the visible window
-        const rc = self.cursorRowCol();
-        if (rc.row < self.row_offset) {
-            self.row_offset = rc.row;
-        } else if (rc.row >= self.row_offset + vp_h) {
-            self.row_offset = rc.row + 1 - vp_h;
+        const cur_row = self.cursorRow();
+        if (cur_row < self.row_offset) {
+            self.row_offset = cur_row;
+        } else if (cur_row >= self.row_offset + vp_h) {
+            self.row_offset = cur_row + 1 - vp_h;
         }
         self.row_offset = @min(self.row_offset, rows -| vp_h);
 
@@ -1410,11 +1401,9 @@ pub const TextInput = struct {
             }
 
             if (has_focus) {
-                // the cursor's screen column within its row (its offset
-                // counts codepoints, so convert to display columns)
-                const cur_col = self.columnsBetween(self.row_starts.items[rc.row], self.cursor);
+                const cur_col = self.columnsBetween(self.row_starts.items[cur_row], self.cursor);
                 if (cur_col < inner_width - bar) {
-                    const view_row = rc.row - self.row_offset;
+                    const view_row = cur_row - self.row_offset;
                     const cursor_cell = try grid.cell(border_size + cur_col, border_size + view_row);
                     if (cursor_cell.rune == 0 and !cursor_cell.continuation) {
                         try grid.setRune(border_size + cur_col, border_size + view_row, ' ');
@@ -1475,16 +1464,26 @@ pub const TextInput = struct {
                 .arrow_up, .arrow_down, .home, .end => {
                     const wrap_width = self.last_wrap_width orelse return;
                     try self.computeRowStarts(allocator, wrap_width);
-                    const rc = self.cursorRowCol();
+                    const row = self.cursorRow();
                     switch (key) {
-                        .arrow_up => if (rc.row > 0) {
-                            self.cursor = @min(self.row_starts.items[rc.row - 1] + rc.offset, self.rowMaxIndex(rc.row - 1));
+                        .arrow_up, .arrow_down => {
+                            const target_row = if (key == .arrow_up) blk: {
+                                if (row == 0) return;
+                                break :blk row - 1;
+                            } else blk: {
+                                if (row + 1 >= self.row_starts.items.len) return;
+                                break :blk row + 1;
+                            };
+                            var col = self.columnsBetween(self.row_starts.items[row], self.cursor);
+                            const max = self.rowMaxIndex(target_row);
+                            var i = self.row_starts.items[target_row];
+                            while (i < max and col >= self.contentCellWidth(i)) : (i += 1) {
+                                col -= self.contentCellWidth(i);
+                            }
+                            self.cursor = i;
                         },
-                        .arrow_down => if (rc.row + 1 < self.row_starts.items.len) {
-                            self.cursor = @min(self.row_starts.items[rc.row + 1] + rc.offset, self.rowMaxIndex(rc.row + 1));
-                        },
-                        .home => self.cursor = self.row_starts.items[rc.row],
-                        .end => self.cursor = self.rowMaxIndex(rc.row),
+                        .home => self.cursor = self.row_starts.items[row],
+                        .end => self.cursor = self.rowMaxIndex(row),
                         else => unreachable,
                     }
                     return;
@@ -1560,11 +1559,6 @@ pub fn Scroll(comptime Widget: type) type {
         x: isize,
         y: isize,
         options: ScrollOptions,
-        // columns/rows the scroll bar actually occupied on the last build. zero
-        // when the content fit and no bar was drawn; used to keep scrollToRect's
-        // viewport math in sync with what was rendered.
-        bar_w: usize,
-        bar_h: usize,
         // the content viewport of the last build, bars excluded. unlike the grid
         // it survives clearGrid, which a parent calls once it has drawn the grid.
         viewport: ?layout.Size = null,
@@ -1613,8 +1607,6 @@ pub fn Scroll(comptime Widget: type) type {
                 .x = 0,
                 .y = 0,
                 .options = options,
-                .bar_w = 0,
-                .bar_h = 0,
             };
         }
 
@@ -1628,8 +1620,6 @@ pub fn Scroll(comptime Widget: type) type {
             self.clearGrid();
             // drop the borrowed content grid before the child can rebuild
             self.getFocus().scroll = null;
-            self.bar_w = 0;
-            self.bar_h = 0;
 
             if (constraint.max_size.width == 0 or constraint.max_size.height == 0) {
                 self.getFocus().clear();
@@ -1668,6 +1658,8 @@ pub fn Scroll(comptime Widget: type) type {
                 return;
             }
 
+            var reserve_w: usize = 0;
+            var reserve_h: usize = 0;
             if (self.child.getGrid()) |measured| {
                 const vp_w = constraint.max_size.width orelse measured.size.width;
                 const vp_h = constraint.max_size.height orelse measured.size.height;
@@ -1679,8 +1671,6 @@ pub fn Scroll(comptime Widget: type) type {
                 // fixed for .both (unbounded child) and the cross axis doesn't
                 // affect overflow for single-direction scrolls, so this settles in
                 // one pass.
-                var reserve_w: usize = 0;
-                var reserve_h: usize = 0;
                 if (self.options.show_bar) {
                     for (0..2) |_| {
                         // hide the bar if there isn't room for it and at
@@ -1696,13 +1686,9 @@ pub fn Scroll(comptime Widget: type) type {
                 if ((reserve_w != 0 or reserve_h != 0) and dir != .both) {
                     try self.child.build(allocator, childConstraint(dir, constraint, reserve_w, reserve_h), root_focus);
                 }
-                self.bar_w = reserve_w;
-                self.bar_h = reserve_h;
             }
 
             if (self.child.getGrid()) |child_grid| {
-                const reserve_w = self.bar_w;
-                const reserve_h = self.bar_h;
                 const bound_w = subReserve(constraint.max_size.width, reserve_w);
                 const bound_h = subReserve(constraint.max_size.height, reserve_h);
                 const avail_w = bound_w orelse child_grid.size.width;
