@@ -42,7 +42,17 @@ pub const Text = struct {
         // measure in display columns, not codepoints: wide (e.g. CJK)
         // runes occupy two cells
         const content_width = try wth.displayWidth(self.content);
-        var grid = try Grid.init(allocator, .{ .width = @max(1, @min(content_width, constraint.max_size.width orelse content_width)), .height = 1 });
+        var width = @max(1, @min(content_width, constraint.max_size.width orelse content_width));
+        if (constraint.min_size.width) |min_width| {
+            width = @max(width, min_width);
+            if (constraint.max_size.width) |max_width| width = @min(width, max_width);
+        }
+        var height: usize = 1;
+        if (constraint.min_size.height) |min_height| {
+            height = @max(height, min_height);
+            if (constraint.max_size.height) |max_height| height = @min(height, max_height);
+        }
+        var grid = try Grid.init(allocator, .{ .width = width, .height = height });
         errdefer grid.deinit();
         if (!self.style.eql(.{})) grid.fill(self.style);
         var utf8 = (try std.unicode.Utf8View.init(self.content)).iterator();
@@ -769,9 +779,10 @@ pub const TextBox = struct {
                 const run: Run = if (run_index < self.runs.items.len) self.runs.items[run_index] else .{ .end = 0, .style = .{} };
                 const cell = try grid.cell(x + border_size, y + border_size);
                 cell.style = run.style.over(self.options.style);
-                if (run.link_len != 0) cell.link = try grid.addLink(self.run_link_text.items[run.link_start..][0..run.link_len]);
                 while (link_index < self.links.items.len and self.links.items[link_index].end <= i) link_index += 1;
-                if (link_index < self.links.items.len) {
+                if (run.link_len != 0) {
+                    cell.link = try grid.addLink(self.run_link_text.items[run.link_start..][0..run.link_len]);
+                } else if (link_index < self.links.items.len) {
                     const link = self.links.items[link_index];
                     if (link.start <= i) cell.link = try grid.addLink(self.link_text.items[link.text_start..][0 .. link.end - link.start]);
                 }
@@ -872,7 +883,10 @@ pub const TextBox = struct {
             var utf8 = (try std.unicode.Utf8View.init(span.text)).iterator();
             while (utf8.nextCodepoint()) |codepoint| {
                 if (codepoint == '\t') {
-                    const spaces = tab_width - (column -| tab_start) % tab_width;
+                    const spaces = if (column < tab_start)
+                        tab_start - column
+                    else
+                        tab_width - (column - tab_start) % tab_width;
                     try codepoints.appendNTimes(allocator, ' ', spaces);
                     column += spaces;
                     continue;
@@ -1010,8 +1024,9 @@ fn wrapWords(allocator: std.mem.Allocator, lines: *std.ArrayList(Line), content:
             if (line_width > 0 and line_width + gap + wth.cellWidth(content[word_start]) > max_width) {
                 try lines.append(allocator, .{ .start = line_start, .end = line_end, .width = line_width, .indent = line_indent });
                 line_start = word_start;
-                line_width = wrap_indent;
-                line_indent = wrap_indent;
+                const first_w = wth.cellWidth(content[word_start]);
+                line_indent = if (wrap_indent + first_w <= max_width) wrap_indent else 0;
+                line_width = line_indent;
             } else {
                 line_width += gap;
             }
@@ -1020,8 +1035,8 @@ fn wrapWords(allocator: std.mem.Allocator, lines: *std.ArrayList(Line), content:
                 if (line_width > line_indent and line_width + rune_width > max_width) {
                     try lines.append(allocator, .{ .start = line_start, .end = index, .width = line_width, .indent = line_indent });
                     line_start = index;
-                    line_width = wrap_indent;
-                    line_indent = wrap_indent;
+                    line_indent = if (wrap_indent + rune_width <= max_width) wrap_indent else 0;
+                    line_width = line_indent;
                 }
                 line_width += rune_width;
             }
@@ -1240,22 +1255,25 @@ pub const TextInput = struct {
         }, .style = base.style } else null;
 
         const border_size: usize = if (effective_border) |_| 1 else 0;
-        const height: usize = 1 + border_size * 2;
+        const min_height: usize = 1 + border_size * 2;
         if (constraint.max_size.height) |max_height| {
-            if (max_height < height) return;
+            if (max_height < min_height) return;
         }
+        var height = @max(min_height, constraint.min_size.height orelse min_height);
+        if (constraint.max_size.height) |max_height| height = @min(height, max_height);
 
         // width is fixed at the option's visible_width (longer content
         // scrolls horizontally inside it), or fills the constraint. an
         // unbounded fill has no width to take, so it renders nothing.
         const width: usize = blk: {
-            const visible_width = self.options.visible_width orelse break :blk constraint.max_size.width orelse return;
+            const visible_width = self.options.visible_width orelse break :blk constraint.max_size.width orelse constraint.min_size.width orelse return;
             // widen for the labels so they stay visible between the corners
             const label_min = if (border_size > 0)
                 @max(try wth.displayWidth(self.options.top_label.text), try wth.displayWidth(self.options.bottom_label.text))
             else
                 0;
-            const desired_width = @max(visible_width, label_min) + border_size * 2;
+            var desired_width = @max(visible_width, label_min) + border_size * 2;
+            if (constraint.min_size.width) |min_width| desired_width = @max(desired_width, min_width);
             break :blk if (constraint.max_size.width) |max_width|
                 @min(desired_width, max_width)
             else
@@ -1321,10 +1339,10 @@ pub const TextInput = struct {
                     // a wide rune that doesn't fit the last column is
                     // left undrawn
                     if (col + w > inner_width) break;
-                    try grid.setRune(cell_x, cell_y, if (self.options.password) '•' else self.content.items[content_index]);
                     if (content_index == self.cursor and has_focus) {
                         (try grid.cell(cell_x, cell_y)).style.inverted = true;
                     }
+                    try grid.setRune(cell_x, cell_y, if (self.options.password) '•' else self.content.items[content_index]);
                     col += w;
                     content_index += 1;
                 } else {
@@ -1347,11 +1365,11 @@ pub const TextInput = struct {
         self.grid = grid;
     }
 
-    fn viewportRows(self: *const TextInput, rows: usize, avail_rows: ?usize) usize {
+    fn viewportRows(self: *const TextInput, rows: usize, min_rows: usize, avail_rows: ?usize) usize {
         if (self.options.scroll.fill) {
             if (avail_rows) |available| return available;
         }
-        const wanted = if (self.options.visible_height) |v| @max(1, v) else rows;
+        const wanted = @max(if (self.options.visible_height) |v| @max(1, v) else rows, min_rows);
         return @min(wanted, avail_rows orelse wanted);
     }
 
@@ -1368,6 +1386,7 @@ pub const TextInput = struct {
         if (avail_rows) |available| {
             if (available == 0) return;
         }
+        const min_rows = (constraint.min_size.height orelse 0) -| border_size * 2;
 
         // one column is reserved so the caret can sit past a full row;
         // when the rows overflow, another goes to the scroll bar (which
@@ -1376,13 +1395,13 @@ pub const TextInput = struct {
         var wrap_width = @max(1, inner_width -| 1);
         try self.computeRowStarts(allocator, wrap_width);
         var rows = self.row_starts.items.len;
-        var vp_h = self.viewportRows(rows, avail_rows);
-        if (rows > vp_h and self.options.scroll.show_bar and !self.options.scroll.web_native) {
+        var vp_h = self.viewportRows(rows, min_rows, avail_rows);
+        if (inner_width > 1 and rows > vp_h and self.options.scroll.show_bar and !self.options.scroll.web_native) {
             bar = 1;
             wrap_width = @max(1, inner_width -| 2);
             try self.computeRowStarts(allocator, wrap_width);
             rows = self.row_starts.items.len;
-            vp_h = self.viewportRows(rows, avail_rows);
+            vp_h = self.viewportRows(rows, min_rows, avail_rows);
         }
         self.last_wrap_width = wrap_width;
 
@@ -1423,11 +1442,17 @@ pub const TextInput = struct {
                 const cur_col = self.columnsBetween(self.row_starts.items[cur_row], self.cursor);
                 if (cur_col < inner_width - bar) {
                     const view_row = cur_row - self.row_offset;
-                    const cursor_cell = try grid.cell(border_size + cur_col, border_size + view_row);
+                    const cursor_x = border_size + cur_col;
+                    const cursor_y = border_size + view_row;
+                    const cursor_cell = try grid.cell(cursor_x, cursor_y);
                     if (cursor_cell.rune == 0 and !cursor_cell.continuation) {
-                        try grid.setRune(border_size + cur_col, border_size + view_row, ' ');
+                        try grid.setRune(cursor_x, cursor_y, ' ');
                     }
                     cursor_cell.style.inverted = true;
+                    if (cur_col + 1 < inner_width - bar) {
+                        const next_cell = try grid.cell(cursor_x + 1, cursor_y);
+                        if (next_cell.continuation) next_cell.style.inverted = true;
+                    }
                 }
             }
 
@@ -1453,12 +1478,16 @@ pub const TextInput = struct {
         // the clicked row's first index and the last the cursor can take.
         // a click on the border counts as one on the nearest cell.
         const border_size: usize = if (self.options.border != null) 1 else 0;
-        var col = (mouse.x - r.x) -| border_size;
+        const inner_w = r.size.width -| border_size * 2;
+        const inner_h = r.size.height -| border_size * 2;
+        if (inner_w == 0 or inner_h == 0) return;
+        var col = @min((mouse.x - r.x) -| border_size, inner_w - 1);
         var start = self.scroll_offset;
         var max = self.content.items.len;
         if (self.options.multiline) {
             try self.computeRowStarts(allocator, self.last_wrap_width orelse return);
-            const row = @min(self.row_offset + ((mouse.y - r.y) -| border_size), self.row_starts.items.len - 1);
+            const view_row = @min((mouse.y - r.y) -| border_size, inner_h - 1);
+            const row = @min(self.row_offset + view_row, self.row_starts.items.len - 1);
             start = self.row_starts.items[row];
             max = self.rowMaxIndex(row);
         }
@@ -1526,7 +1555,7 @@ pub const TextInput = struct {
             },
             .codepoint => |cp| {
                 // ignore control characters; only printable text is inserted
-                if (cp < 0x20) return;
+                if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return;
                 try self.content.insert(allocator, self.cursor, cp);
                 self.cursor += 1;
             },
