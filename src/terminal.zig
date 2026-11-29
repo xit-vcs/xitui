@@ -455,14 +455,17 @@ pub const Core = switch (builtin.target.os.tag) {
             // ECHO must stay off: with it on the terminal echoes input bytes
             // back, and SGR mouse release sequences (which end in lowercase
             // 'm') get interpreted as Select Graphic Rendition — clicking
-            // at column 31 would turn text red, etc.
-            self.raw.lflag = .{ .ISIG = true, .IEXTEN = true };
-            self.raw.iflag = .{ .ICRNL = true, .IUTF8 = true };
+            // at column 31 would turn text red, etc. IEXTEN stays off so
+            // ctrl+v (VLNEXT), ctrl+o (VDISCARD), ctrl+t (VSTATUS), and
+            // ctrl+y (VDSUSP) aren't intercepted by the line discipline.
+            self.raw.lflag = .{ .ISIG = true };
+            self.raw.iflag = .{};
             // oflag is left as-is: rendering only uses cursor positioning, so
             // clearing ONLCR gains nothing, and if a parent like `zig build`
             // dies on ctrl+c before we cook, the shell can snapshot our raw
             // state and keep it, skewing the output of later commands.
             self.raw.cflag.CSIZE = .CS8;
+            self.raw.cflag.PARENB = false;
             // reads return as soon as bytes arrive, or empty after 100 ms
             // idle, so the read loop can check quit/resize
             self.raw.cc[@backingInt(std.posix.V.TIME)] = 1;
@@ -478,10 +481,6 @@ pub const Core = switch (builtin.target.os.tag) {
             };
             self.raw.cc[@backingInt(std.posix.V.SUSP)] = disabled;
             self.raw.cc[@backingInt(std.posix.V.QUIT)] = disabled;
-            // macos and the bsds also stop on ctrl+y (delayed suspend)
-            if (@hasField(std.posix.V, "DSUSP")) {
-                self.raw.cc[@backingInt(std.posix.V.DSUSP)] = disabled;
-            }
             try std.posix.tcsetattr(self.tty.handle, .FLUSH, self.raw);
         }
 
@@ -545,8 +544,13 @@ pub const Core = switch (builtin.target.os.tag) {
         }
 
         fn bytesAvailable(self: *Core) !usize {
-            // darwin's std.c.T lacks FIONREAD
-            const fionread = if (@hasDecl(std.posix.T, "FIONREAD")) std.posix.T.FIONREAD else 0x4004667f;
+            // darwin and some bsds lack FIONREAD in std.c.T
+            const fionread = if (@hasDecl(std.posix.T, "FIONREAD"))
+                std.posix.T.FIONREAD
+            else switch (builtin.target.os.tag) {
+                .macos, .freebsd, .openbsd, .netbsd, .dragonfly => 0x4004667f,
+                else => @compileError("FIONREAD not defined for target OS"),
+            };
             var n: c_int = 0;
             while (true) {
                 const rc = std.posix.system.ioctl(self.tty.handle, fionread, @intFromPtr(&n));
