@@ -93,6 +93,16 @@ pub const Core = switch (builtin.target.os.tag) {
             },
         };
 
+        pub extern "kernel32" fn CreateFileW(
+            lpFileName: [*:0]const u16,
+            dwDesiredAccess: std.os.windows.DWORD,
+            dwShareMode: std.os.windows.DWORD,
+            lpSecurityAttributes: ?*anyopaque,
+            dwCreationDisposition: std.os.windows.DWORD,
+            dwFlagsAndAttributes: std.os.windows.DWORD,
+            hTemplateFile: ?std.os.windows.HANDLE,
+        ) callconv(.winapi) std.os.windows.HANDLE;
+
         pub extern "kernel32" fn ReadConsoleInputW(
             hConsoleInput: std.os.windows.HANDLE,
             lpBuffer: [*]INPUT_RECORD,
@@ -165,7 +175,8 @@ pub const Core = switch (builtin.target.os.tag) {
 
         fn ctrlHandler(event: std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL {
             const CTRL_C_EVENT = 0;
-            if (event != CTRL_C_EVENT) return .FALSE;
+            const CTRL_BREAK_EVENT = 1;
+            if (event != CTRL_C_EVENT and event != CTRL_BREAK_EVENT) return .FALSE;
             quit.store(true, .monotonic);
             return .TRUE;
         }
@@ -186,39 +197,96 @@ pub const Core = switch (builtin.target.os.tag) {
         }
 
         pub const Tty = struct {
+            in_handle: std.os.windows.HANDLE,
+            out_handle: std.os.windows.HANDLE,
             old_out_mode: std.os.windows.DWORD,
             old_in_mode: std.os.windows.DWORD,
 
             pub const Writer = struct {
+                out_handle: std.os.windows.HANDLE,
                 interface: std.Io.Writer,
-            };
+                // trailing incomplete utf-8 bytes carried across drain calls
+                utf8_buf: [4]u8 = undefined,
+                utf8_len: usize = 0,
 
-            fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-                if (w.end > 0) {
-                    try writeUtf8(w.buffered());
-                    return w.consumeAll();
-                }
-                var consumed: usize = 0;
-                for (data, 0..) |bytes, i| {
-                    const count = if (i + 1 == data.len) splat else 1;
-                    for (0..count) |_| {
-                        try writeUtf8(bytes);
-                        consumed += bytes.len;
+                fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+                    const self: *Writer = @fieldParentPtr("interface", w);
+                    if (w.end > 0) {
+                        var done: usize = 0;
+                        errdefer _ = w.consume(done);
+                        try self.writeUtf8(w.buffered(), &done);
+                        return w.consumeAll();
                     }
+                    var consumed: usize = 0;
+                    for (data, 0..) |bytes, i| {
+                        const count = if (i + 1 == data.len) splat else 1;
+                        for (0..count) |_| {
+                            var done: usize = 0;
+                            try self.writeUtf8(bytes, &done);
+                            consumed += bytes.len;
+                        }
+                    }
+                    return consumed;
                 }
-                return consumed;
-            }
 
-            fn writeUtf8(bytes: []const u8) std.Io.Writer.Error!void {
-                const out_handle = std.Io.File.stdout().handle;
-                var utf16_buffer: [write_buffer_size]u16 = undefined;
-                var start: usize = 0;
-                while (start < bytes.len) {
-                    var end = start + @min(bytes.len - start, write_buffer_size);
-                    // keep each utf-8 character together at the chunk boundary
-                    while (end < bytes.len and end > start and bytes[end] & 0xc0 == 0x80) end -= 1;
-                    if (end == start) return error.WriteFailed;
-                    const size = std.unicode.utf8ToUtf16Le(&utf16_buffer, bytes[start..end]) catch return error.WriteFailed;
+                fn writeUtf8(self: *Writer, bytes: []const u8, done: *usize) std.Io.Writer.Error!void {
+                    var start: usize = 0;
+                    if (self.utf8_len > 0 and bytes.len > 0) {
+                        const expected = std.unicode.utf8ByteSequenceLength(self.utf8_buf[0]) catch {
+                            self.utf8_len = 0;
+                            return error.WriteFailed;
+                        };
+                        while (self.utf8_len < expected and start < bytes.len) {
+                            if ((bytes[start] & 0xc0) != 0x80) {
+                                // truncated carry: discard it and keep processing from bytes[start..]
+                                self.utf8_len = 0;
+                                break;
+                            }
+                            self.utf8_buf[self.utf8_len] = bytes[start];
+                            self.utf8_len += 1;
+                            start += 1;
+                        }
+                        done.* = start;
+                        if (self.utf8_len == expected) {
+                            self.utf8_len = 0;
+                            try writeUtf8Chunk(self.out_handle, self.utf8_buf[0..expected]);
+                        } else if (self.utf8_len > 0) {
+                            return;
+                        }
+                    }
+
+                    // hold back any incomplete utf-8 sequence at the end of `bytes`
+                    var complete_end = bytes.len;
+                    if (complete_end > start) {
+                        var lead = complete_end - 1;
+                        while (lead > start and (bytes[lead] & 0xc0) == 0x80) lead -= 1;
+                        const expected = std.unicode.utf8ByteSequenceLength(bytes[lead]) catch return error.WriteFailed;
+                        if (complete_end - lead < expected) {
+                            complete_end = lead;
+                        }
+                    }
+
+                    while (start < complete_end) {
+                        var end = start + @min(complete_end - start, write_buffer_size);
+                        // keep each utf-8 character together at the chunk boundary
+                        while (end < complete_end and end > start and bytes[end] & 0xc0 == 0x80) end -= 1;
+                        if (end == start) return error.WriteFailed;
+                        try writeUtf8Chunk(self.out_handle, bytes[start..end]);
+                        start = end;
+                        done.* = start;
+                    }
+
+                    if (complete_end < bytes.len) {
+                        const tail = bytes[complete_end..];
+                        @memcpy(self.utf8_buf[0..tail.len], tail);
+                        self.utf8_len = tail.len;
+                    }
+                    done.* = bytes.len;
+                }
+
+                fn writeUtf8Chunk(out_handle: std.os.windows.HANDLE, bytes: []const u8) std.Io.Writer.Error!void {
+                    var utf16_buffer: [write_buffer_size]u16 = undefined;
+                    const size = std.unicode.utf8ToUtf16Le(&utf16_buffer, bytes) catch return error.WriteFailed;
                     const utf16_bytes = utf16_buffer[0..size];
                     // windows counts utf-16 units, not codepoints
                     var written: usize = 0;
@@ -231,22 +299,53 @@ pub const Core = switch (builtin.target.os.tag) {
                         if (num_chars_written == 0) return error.WriteFailed;
                         written += num_chars_written;
                     }
-                    start = end;
                 }
-            }
+            };
 
-            pub fn writer(_: Tty, buffer: []u8) Writer {
+            pub fn writer(self: Tty, buffer: []u8) Writer {
                 return .{
+                    .out_handle = self.out_handle,
                     .interface = .{
-                        .vtable = &.{ .drain = drain },
+                        .vtable = &.{ .drain = Writer.drain },
                         .buffer = buffer,
                     },
                 };
             }
         };
 
+        fn openConsole(name: [*:0]const u16) !std.os.windows.HANDLE {
+            const GENERIC_READ: std.os.windows.DWORD = 0x80000000;
+            const GENERIC_WRITE: std.os.windows.DWORD = 0x40000000;
+            const FILE_SHARE_READ: std.os.windows.DWORD = 0x00000001;
+            const FILE_SHARE_WRITE: std.os.windows.DWORD = 0x00000002;
+            const OPEN_EXISTING: std.os.windows.DWORD = 3;
+            const handle = CreateFileW(
+                name,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null,
+                OPEN_EXISTING,
+                0,
+                null,
+            );
+            if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
+                return switch (std.os.windows.GetLastError()) {
+                    .FILE_NOT_FOUND, .ACCESS_DENIED, .INVALID_HANDLE => error.NoConsole,
+                    else => |err| std.os.windows.unexpectedError(err),
+                };
+            }
+            return handle;
+        }
+
         fn open(_: std.Io, allocator: std.mem.Allocator, parser: EscapeParser, write_buffer: []u8) !Core {
+            const in_handle = try openConsole(std.unicode.utf8ToUtf16LeStringLiteral("CONIN$"));
+            errdefer std.os.windows.CloseHandle(in_handle);
+            const out_handle = try openConsole(std.unicode.utf8ToUtf16LeStringLiteral("CONOUT$"));
+            errdefer std.os.windows.CloseHandle(out_handle);
+
             const tty = Tty{
+                .in_handle = in_handle,
+                .out_handle = out_handle,
                 .old_out_mode = undefined,
                 .old_in_mode = undefined,
             };
@@ -259,11 +358,13 @@ pub const Core = switch (builtin.target.os.tag) {
             };
         }
 
-        fn close(_: *Core, _: std.Io) void {}
+        fn close(self: *Core, _: std.Io) void {
+            std.os.windows.CloseHandle(self.tty.in_handle);
+            std.os.windows.CloseHandle(self.tty.out_handle);
+        }
 
         fn enableRaw(self: *Core) !void {
-            const out_handle = std.Io.File.stdout().handle;
-            if (GetConsoleMode(out_handle, &self.tty.old_out_mode) == .FALSE) {
+            if (GetConsoleMode(self.tty.out_handle, &self.tty.old_out_mode) == .FALSE) {
                 return error.FailedToGetConsoleMode;
             }
             const ENABLE_PROCESSED_OUTPUT: std.os.windows.DWORD = 0x0001;
@@ -272,35 +373,38 @@ pub const Core = switch (builtin.target.os.tag) {
             // enable processing for the ansi escape codes used by the renderer.
             // virtual terminal processing requires processed output.
             const new_out_mode = (self.tty.old_out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING) & ~ENABLE_WRAP_AT_EOL_OUTPUT;
-            if (SetConsoleMode(out_handle, new_out_mode) == .FALSE) {
+            if (SetConsoleMode(self.tty.out_handle, new_out_mode) == .FALSE) {
                 return error.FailedToSetConsoleMode;
             }
-            errdefer _ = SetConsoleMode(out_handle, self.tty.old_out_mode);
+            errdefer _ = SetConsoleMode(self.tty.out_handle, self.tty.old_out_mode);
 
-            const in_handle = std.Io.File.stdin().handle;
-            if (GetConsoleMode(in_handle, &self.tty.old_in_mode) == .FALSE) {
+            if (GetConsoleMode(self.tty.in_handle, &self.tty.old_in_mode) == .FALSE) {
                 return error.FailedToGetConsoleMode;
             }
+            const ENABLE_PROCESSED_INPUT: std.os.windows.DWORD = 0x0001;
+            const ENABLE_LINE_INPUT: std.os.windows.DWORD = 0x0002;
+            const ENABLE_ECHO_INPUT: std.os.windows.DWORD = 0x0004;
             const ENABLE_WINDOW_INPUT: std.os.windows.DWORD = 0x0008;
             const ENABLE_MOUSE_INPUT: std.os.windows.DWORD = 0x0010;
             const ENABLE_QUICK_EDIT_MODE: std.os.windows.DWORD = 0x0040;
             const ENABLE_EXTENDED_FLAGS: std.os.windows.DWORD = 0x0080;
             const ENABLE_VIRTUAL_TERMINAL_INPUT: std.os.windows.DWORD = 0x0200;
+            // ENABLE_PROCESSED_INPUT stays on so ctrl+c triggers ctrlHandler.
             // ENABLE_EXTENDED_FLAGS is required for ENABLE_QUICK_EDIT_MODE to
             // take effect; quick edit mode would otherwise swallow mouse events.
             // virtual terminal input delivers keys, mouse, and terminal replies
             // as escape sequences, so they decode through the same parser as on
             // posix. mouse input comes from the sequences enableMouse requests,
             // not console mouse events.
-            const new_in_mode = (self.tty.old_in_mode | ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT) & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_MOUSE_INPUT);
-            if (SetConsoleMode(in_handle, new_in_mode) == .FALSE) {
+            const new_in_mode = (self.tty.old_in_mode | ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT) & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_QUICK_EDIT_MODE | ENABLE_MOUSE_INPUT);
+            if (SetConsoleMode(self.tty.in_handle, new_in_mode) == .FALSE) {
                 return error.FailedToSetConsoleMode;
             }
         }
 
         fn restoreModes(self: *Core) void {
-            _ = SetConsoleMode(std.Io.File.stdout().handle, self.tty.old_out_mode);
-            _ = SetConsoleMode(std.Io.File.stdin().handle, self.tty.old_in_mode);
+            _ = SetConsoleMode(self.tty.out_handle, self.tty.old_out_mode);
+            _ = SetConsoleMode(self.tty.in_handle, self.tty.old_in_mode);
         }
 
         // bypasses self.writer and large stack buffers so it is safe to call
@@ -312,12 +416,11 @@ pub const Core = switch (builtin.target.os.tag) {
             var utf16: [buf.len]u16 = undefined;
             for (bytes, 0..) |b, i| utf16[i] = b;
             const seq = utf16[0..bytes.len];
-            const out_handle = std.Io.File.stdout().handle;
             var written: usize = 0;
             while (written < seq.len) {
                 const remaining = seq[written..];
                 var num_written: std.os.windows.DWORD = undefined;
-                if (WriteConsoleW(out_handle, remaining.ptr, @intCast(remaining.len), &num_written, null) == .FALSE) break;
+                if (WriteConsoleW(self.tty.out_handle, remaining.ptr, @intCast(remaining.len), &num_written, null) == .FALSE) break;
                 if (num_written == 0) break;
                 written += num_written;
             }
@@ -353,13 +456,12 @@ pub const Core = switch (builtin.target.os.tag) {
         }
 
         fn readKey(self: *Core, io: std.Io, blocking: bool) !?inp.Key {
-            const in_handle = std.Io.File.stdin().handle;
             while (!quit.load(.monotonic)) {
                 if (resized.swap(false, .monotonic)) return .{ .event = .resize };
                 if (self.parser.popQueued()) |key| return key;
 
                 const timeout: std.os.windows.DWORD = @intCast(self.input_deadline.waitMilliseconds(io, &self.parser, blocking));
-                waitForSingleObject(in_handle, timeout) catch |err| switch (err) {
+                waitForSingleObject(self.tty.in_handle, timeout) catch |err| switch (err) {
                     error.WaitAbandoned => return null,
                     error.WaitTimeOut => {
                         try self.input_deadline.expire(io, &self.parser);
@@ -372,7 +474,7 @@ pub const Core = switch (builtin.target.os.tag) {
 
                 var records: [64]INPUT_RECORD = undefined;
                 var num_records: std.os.windows.DWORD = undefined;
-                if (ReadConsoleInputW(in_handle, &records, records.len, &num_records) == .FALSE) {
+                if (ReadConsoleInputW(self.tty.in_handle, &records, records.len, &num_records) == .FALSE) {
                     return error.FailedToReadConsoleInputW;
                 }
                 for (records[0..num_records]) |record| switch (record.EventType) {
@@ -380,12 +482,14 @@ pub const Core = switch (builtin.target.os.tag) {
                     0x0001 => try self.queueKeyEvent(io, record.Event.KeyEvent),
                     // WINDOW_BUFFER_SIZE_EVENT
                     0x0004 => resized.store(true, .monotonic),
-                    // MOUSE_EVENT, MENU_EVENT, FOCUS_EVENT
-                    0x0002, 0x0008, 0x0010 => {},
-                    else => return error.UnrecognizedEventType,
+                    // ignore MOUSE_EVENT, MENU_EVENT, FOCUS_EVENT, and any unknown types
+                    else => {},
                 };
-                // keys and resizes are delivered at the top of the loop
-                if (!blocking and num_records == 0) return null;
+                if (!blocking) {
+                    if (resized.swap(false, .monotonic)) return .{ .event = .resize };
+                    try self.input_deadline.expire(io, &self.parser);
+                    return self.parser.popQueued();
+                }
             }
             return null;
         }
@@ -628,13 +732,12 @@ pub const Terminal = struct {
     pub fn getSize(self: *const Terminal) !Size {
         switch (builtin.target.os.tag) {
             .windows => {
-                const out_handle = std.Io.File.stdout().handle;
                 var info: Core.CONSOLE_SCREEN_BUFFER_INFO = undefined;
-                if (Core.GetConsoleScreenBufferInfo(out_handle, &info) == .FALSE) {
+                if (Core.GetConsoleScreenBufferInfo(self.core.tty.out_handle, &info) == .FALSE) {
                     return error.FailedToGetConsoleScreenBufferInfo;
                 }
-                const width = info.srWindow.Right - info.srWindow.Left + 1;
-                const height = info.srWindow.Bottom - info.srWindow.Top + 1;
+                const width = @as(i32, info.srWindow.Right) - @as(i32, info.srWindow.Left) + 1;
+                const height = @as(i32, info.srWindow.Bottom) - @as(i32, info.srWindow.Top) + 1;
                 return .{
                     .width = if (width < 0) 0 else @intCast(width),
                     .height = if (height < 0) 0 else @intCast(height),
