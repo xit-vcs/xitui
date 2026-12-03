@@ -1255,12 +1255,12 @@ pub const TextInput = struct {
         }, .style = base.style } else null;
 
         const border_size: usize = if (effective_border) |_| 1 else 0;
-        const min_height: usize = 1 + border_size * 2;
+        // a single-line input is always one row of content; multiline sizes its
+        // own rows (honoring min_size) in buildMultiline
+        const height: usize = 1 + border_size * 2;
         if (constraint.max_size.height) |max_height| {
-            if (max_height < min_height) return;
+            if (max_height < height) return;
         }
-        var height = @max(min_height, constraint.min_size.height orelse min_height);
-        if (constraint.max_size.height) |max_height| height = @min(height, max_height);
 
         // width is fixed at the option's visible_width (longer content
         // scrolls horizontally inside it), or fills the constraint. an
