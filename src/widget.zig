@@ -47,12 +47,7 @@ pub const Text = struct {
             width = @max(width, min_width);
             if (constraint.max_size.width) |max_width| width = @min(width, max_width);
         }
-        var height: usize = 1;
-        if (constraint.min_size.height) |min_height| {
-            height = @max(height, min_height);
-            if (constraint.max_size.height) |max_height| height = @min(height, max_height);
-        }
-        var grid = try Grid.init(allocator, .{ .width = width, .height = height });
+        var grid = try Grid.init(allocator, .{ .width = width, .height = 1 });
         errdefer grid.deinit();
         if (!self.style.eql(.{})) grid.fill(self.style);
         var utf8 = (try std.unicode.Utf8View.init(self.content)).iterator();
@@ -1272,8 +1267,7 @@ pub const TextInput = struct {
                 @max(try wth.displayWidth(self.options.top_label.text), try wth.displayWidth(self.options.bottom_label.text))
             else
                 0;
-            var desired_width = @max(visible_width, label_min) + border_size * 2;
-            if (constraint.min_size.width) |min_width| desired_width = @max(desired_width, min_width);
+            const desired_width = @max(visible_width, label_min) + border_size * 2;
             break :blk if (constraint.max_size.width) |max_width|
                 @min(desired_width, max_width)
             else
@@ -1369,7 +1363,7 @@ pub const TextInput = struct {
         if (self.options.scroll.fill) {
             if (avail_rows) |available| return available;
         }
-        const wanted = @max(if (self.options.visible_height) |v| @max(1, v) else rows, min_rows);
+        const wanted = if (self.options.visible_height) |v| @max(1, v) else @max(rows, min_rows);
         return @min(wanted, avail_rows orelse wanted);
     }
 
